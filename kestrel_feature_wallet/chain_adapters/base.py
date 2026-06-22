@@ -349,6 +349,30 @@ class ChainAdapter(ABC):
         """
         raise NotImplementedError("Subclass must implement wait_for_transaction")
 
+    async def get_transaction_status(
+        self, tx_hash: str
+    ) -> Optional[TransactionResult]:
+        """
+        Single (non-blocking) poll of a transaction's confirmation status.
+
+        Unlike :meth:`wait_for_transaction`, this performs exactly one read
+        and returns immediately. It is the read-only primitive the unified
+        wait engine drives.
+
+        Convention:
+            * ``None``                -> still PENDING (not yet mined).
+            * ``TransactionResult``   -> TERMINAL. ``success=True`` means
+              confirmed; ``success=False`` means reverted/failed (see
+              ``error``).
+
+        Args:
+            tx_hash: Transaction hash to poll
+
+        Returns:
+            ``None`` while pending, else a terminal ``TransactionResult``.
+        """
+        raise NotImplementedError("Subclass must implement get_transaction_status")
+
     async def close(self):
         """Clean up any connections."""
         pass
