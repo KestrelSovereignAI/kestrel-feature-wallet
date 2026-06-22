@@ -159,12 +159,15 @@ async def test_poll_malformed_handle():
     assert status.data == {"handle": "garbage"}
 
 
-async def test_poll_adapter_raises_is_failed_not_propagated():
+async def test_poll_transient_rpc_error_stays_pending():
+    """codex P2: a transient RPC read failure must NOT terminate the wait —
+    the tx may still confirm. Stay PENDING so the engine keeps polling; only
+    a mined reverted receipt is a real FAILED."""
     feature = FakeFeature(FakeAdapter(RuntimeError("RPC down")))
     wait = TxWaitable(feature)
 
     status = await wait.poll("ethereum_sepolia:0xabc")
 
-    assert status.outcome is Outcome.FAILED
+    assert status.outcome is Outcome.PENDING
     assert "RPC down" in status.summary
-    assert status.data["error"] == "RPC down"
+    assert status.data["last_error"] == "RPC down"

@@ -89,12 +89,16 @@ class TxWaitable:
 
         try:
             result = await adapter.get_transaction_status(tx_hash)
-        except Exception as exc:  # network/RPC error — report, stay terminal-safe
-            logger.warning("tx status poll failed for %s: %s", handle, exc)
+        except Exception as exc:  # transient RPC/connection error
+            # codex P2: a read failure is NOT a transaction failure. FAILED is
+            # terminal to the wait engine and would abandon a tx that may still
+            # confirm. Stay PENDING so the next poll retries; only a mined
+            # reverted receipt (status == 0, handled below) is a real FAILED.
+            logger.warning("tx status poll failed for %s (will retry): %s", handle, exc)
             return WaitStatus(
-                Outcome.FAILED,
-                f"error polling tx {tx_hash} on {network}: {exc}",
-                data={**data, "error": str(exc)},
+                Outcome.PENDING,
+                f"tx {tx_hash} on {network}: status read failed, retrying ({exc})",
+                data={**data, "last_error": str(exc)},
             )
 
         if result is None:
