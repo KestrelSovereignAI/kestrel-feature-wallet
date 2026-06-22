@@ -123,6 +123,47 @@ class WalletFeature(
         """Return the transaction security hook for auto-registration."""
         return [TransactionSecurityHook()]
 
+    async def post_all_features_loaded(self, agent):
+        """Register the ``tx:`` Waitable provider with the wait engine.
+
+        Lets ``wait("tx:<network>:<tx_hash>")`` (blocking) and
+        ``wait(..., mode="signal")`` dispatch to :class:`TxWaitable`. Guarded
+        on the host actually exposing a ``wait_registry`` so the feature still
+        loads on hosts/tests without the unified wait system.
+        """
+        registry = getattr(agent, "wait_registry", None)
+        if registry is not None:
+            from .wait_provider import TxWaitable
+
+            registry.register(TxWaitable(self), replace=True)
+
+    def get_chain_adapter(self, network: str) -> Any:
+        """Resolve a chain adapter for a network name (read-only polling).
+
+        Mirrors ``TransactionManager.get_adapter`` construction: adapters are
+        created on demand from the network enum. Returns ``None`` when the
+        network name is invalid or EVM support (web3) is unavailable, so the
+        wait provider can report a clean failure instead of raising.
+
+        Args:
+            network: Network value string (e.g. ``"ethereum_sepolia"``).
+        """
+        from .chain_adapters import ChainNetwork, EVMAdapter
+
+        try:
+            chain = ChainNetwork(network)
+        except ValueError:
+            return None
+
+        if EVMAdapter is None:
+            return None
+
+        try:
+            return EVMAdapter(chain)
+        except Exception as exc:  # e.g. web3 missing / RPC config error
+            logger.warning("Could not build adapter for %s: %s", network, exc)
+            return None
+
     def get_router(self) -> Any:
         """Return wallet-owned API routes for host applications.
 

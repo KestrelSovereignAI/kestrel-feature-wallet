@@ -388,6 +388,37 @@ class EVMAdapter(ChainAdapter):
                 network=self.network,
             )
 
+    async def get_transaction_status(
+        self, tx_hash: str
+    ) -> Optional[TransactionResult]:
+        """
+        Single non-blocking poll of an EVM transaction's status.
+
+        Uses ``eth_getTransactionReceipt``, which raises
+        ``TransactionNotFound`` while the transaction is still pending (not
+        yet mined) and otherwise returns a receipt whose ``status`` field is
+        ``1`` (success) or ``0`` (reverted).
+
+        Returns:
+            ``None`` while pending; a terminal ``TransactionResult``
+            (``success`` True/False) once the receipt is available.
+        """
+        try:
+            receipt = self.w3.eth.get_transaction_receipt(tx_hash)
+        except TransactionNotFound:
+            # Not mined yet -> still pending.
+            return None
+
+        return TransactionResult(
+            success=receipt["status"] == 1,
+            tx_hash=tx_hash,
+            block_number=receipt["blockNumber"],
+            gas_used=receipt["gasUsed"],
+            effective_gas_price=receipt.get("effectiveGasPrice"),
+            network=self.network,
+            error=None if receipt["status"] == 1 else "Transaction reverted",
+        )
+
     def _build_tx_dict(
         self, request: TransactionRequest, include_gas: bool = True
     ) -> dict:
