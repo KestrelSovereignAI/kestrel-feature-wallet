@@ -338,6 +338,130 @@ async def test_durable_allocation_provisions_child_wallet_atomically_and_idempot
 
 
 @pytest.mark.asyncio
+async def test_durable_provisioning_uses_atomic_reserve_after_cross_instance_deposit(tmp_path):
+    """A stale parent snapshot cannot reject an exact funded retry in Core."""
+
+    db_path = str(tmp_path / "delegated-child-cross-instance.db")
+    depositor = WalletAgent(
+        agent_id="did:test:cross-parent", initial_balance=Decimal("0"), db_path=db_path
+    )
+    stale_provisioner = WalletAgent(
+        agent_id="did:test:cross-parent", initial_balance=Decimal("999"), db_path=db_path
+    )
+    await depositor.initialize()
+    await stale_provisioner.initialize()
+    assert stale_provisioner.can_afford(Decimal("30"), Currency.FIL) is False
+
+    # Another process deposits exactly the requested budget. The provisioner
+    # must not use its stale synchronous snapshot before SQLite's reserve.
+    assert await depositor.deposit(Decimal("30"), Currency.FIL) is True
+    kwargs = {
+        "allocation_id": "allocation-cross-instance-1",
+        "child_did": "did:test:cross-child",
+        "amount": Decimal("30"),
+        "memo": "budget hold for child did:test:cross-child",
+        "currency": Currency.FIL,
+    }
+    child = await stale_provisioner.reserve_and_provision_delegated_child_wallet(
+        **kwargs
+    )
+    assert child is not None
+    assert child.get_balance(Currency.FIL, "main") == Decimal("30")
+
+    # This is an exact-balance retry after the first reserve consumed the
+    # deposit. It reuses the allocation record rather than rejecting the now
+    # zero balance or charging again.
+    retried = WalletAgent(
+        agent_id="did:test:cross-parent", initial_balance=Decimal("999"), db_path=db_path
+    )
+    await retried.initialize()
+    replayed_child = await retried.reserve_and_provision_delegated_child_wallet(**kwargs)
+    assert replayed_child is not None
+    assert retried.get_balance(Currency.FIL, "main") == Decimal("0")
+
+
+@pytest.mark.asyncio
+async def test_durable_child_release_uses_authoritative_balance_fences_and_retries(tmp_path):
+    """Release cannot credit a stale Core spend counter or revive the child."""
+
+    db_path = str(tmp_path / "delegated-child-release.db")
+    parent = WalletAgent(
+        agent_id="did:test:release-parent",
+        initial_balance=Decimal("100"),
+        db_path=db_path,
+    )
+    await parent.initialize()
+    child = await parent.reserve_and_provision_delegated_child_wallet(
+        allocation_id="allocation-release-1",
+        child_did="did:test:release-child",
+        amount=Decimal("30"),
+        memo="budget hold for child did:test:release-child",
+        currency=Currency.FIL,
+    )
+    assert child is not None
+    assert await child.transfer(Decimal("10"), "child work") is True
+
+    # Release from a fresh parent process: only the durable child balance
+    # (20), not a volatile allocation.spent value, determines the refund.
+    restarted_parent = WalletAgent(
+        agent_id="did:test:release-parent",
+        initial_balance=Decimal("999"),
+        db_path=db_path,
+    )
+    await restarted_parent.initialize()
+    assert await restarted_parent.release_and_fence_delegated_child_wallet(
+        allocation_id="allocation-release-1", currency=Currency.FIL
+    ) == Decimal("20")
+    assert restarted_parent.get_balance(Currency.FIL, "main") == Decimal("80")
+
+    # A crash after commit but before acknowledgement repeats the recorded
+    # result without a second parent credit.
+    retried_parent = WalletAgent(
+        agent_id="did:test:release-parent",
+        initial_balance=Decimal("999"),
+        db_path=db_path,
+    )
+    await retried_parent.initialize()
+    assert await retried_parent.release_and_fence_delegated_child_wallet(
+        allocation_id="allocation-release-1", currency=Currency.FIL
+    ) == Decimal("20")
+    assert retried_parent.get_balance(Currency.FIL, "main") == Decimal("80")
+
+    # Restarted child handles read the same fence. A stale local snapshot or a
+    # post-release top-up cannot authorize another durable debit.
+    restarted_child = WalletAgent(
+        agent_id="did:test:release-child",
+        initial_balance=Decimal("999"),
+        db_path=db_path,
+    )
+    await restarted_child.initialize()
+    assert restarted_child.get_balance(Currency.FIL, "main") == Decimal("0")
+    assert await restarted_child.deposit(Decimal("5"), Currency.FIL) is True
+    assert await restarted_child.transfer(Decimal("1"), "late child work") is False
+    with pytest.raises(RuntimeError, match="has been released"):
+        await restarted_child.prepare_debit_intent(
+            idempotency_key="late-child-spend",
+            amount=Decimal("1"),
+            memo="late child work",
+            currency=Currency.FIL,
+        )
+
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            """SELECT state, released_amount FROM wallet_delegated_allocations
+               WHERE allocation_id = ?""",
+            ("allocation-release-1",),
+        )
+        assert await cursor.fetchone() == ("released", "20")
+        cursor = await db.execute(
+            """SELECT state FROM wallet_delegated_child_wallets
+               WHERE allocation_id = ?""",
+            ("allocation-release-1",),
+        )
+        assert await cursor.fetchone() == ("released",)
+
+
+@pytest.mark.asyncio
 async def test_cross_process_readers_refresh_before_async_decisions(tmp_path):
     """Sync getters remain snapshots; fresh async helpers observe another writer."""
 

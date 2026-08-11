@@ -492,6 +492,13 @@ class WalletAgent:
                 try:
                     balances = await self._balances_for_update(db, seed_if_missing=True)
                     current = balances[currency][balance_type]
+                    if (
+                        delta < 0
+                        and await self._delegated_child_spending_is_fenced(db)
+                    ):
+                        await db.commit()
+                        self._balances = balances
+                        return False, current
                     if require_sufficient and current + delta < 0:
                         await db.commit()
                         self._balances = balances
@@ -932,11 +939,50 @@ class WalletAgent:
                 child_did TEXT NOT NULL,
                 amount TEXT NOT NULL,
                 currency TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active'
+                    CHECK (state IN ('active', 'released')),
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+        # Existing durable allocations predate the child-release fence. Add it
+        # before any mutation so an upgraded parent cannot credit itself from a
+        # child that remains spendable after release.
+        cursor = await db.execute("PRAGMA table_info(wallet_delegated_child_wallets)")
+        child_wallet_columns = {str(row[1]) for row in await cursor.fetchall()}
+        if "state" not in child_wallet_columns:
+            await db.execute(
+                """ALTER TABLE wallet_delegated_child_wallets
+                   ADD COLUMN state TEXT NOT NULL DEFAULT 'active'
+                   CHECK (state IN ('active', 'released'))"""
+            )
+
+    async def _delegated_child_spending_is_fenced(
+        self, db: aiosqlite.Connection
+    ) -> bool:
+        """Whether this wallet was durably released back to its parent.
+
+        A delegated child is a single-purpose wallet. Once its allocation is
+        released, no later top-up or stale process-local snapshot may make it
+        spendable again. The release transaction sets this fence before it
+        commits the parent credit; every debit path reads the same authority
+        while holding SQLite's writer.
+        """
+
+        cursor = await db.execute(
+            """SELECT 1
+                 FROM wallet_delegated_child_wallets AS child
+                 JOIN wallet_delegated_allocations AS allocation
+                   ON allocation.allocation_id = child.allocation_id
+                  AND allocation.agent_id = child.parent_agent_id
+                WHERE child.child_did = ?
+                  AND child.state = 'released'
+                  AND allocation.state = 'released'
+                LIMIT 1""",
+            (self.agent_id,),
+        )
+        return await cursor.fetchone() is not None
 
     @staticmethod
     def _delegated_allocation_id(value: object) -> str:
@@ -1280,6 +1326,17 @@ class WalletAgent:
                     held_amount = Decimal(row[0])
                     if row[1] != normalized_currency.value:
                         raise ValueError("delegated allocation currency does not match")
+                    child_cursor = await db.execute(
+                        """SELECT 1 FROM wallet_delegated_child_wallets
+                           WHERE allocation_id = ? AND parent_agent_id = ?""",
+                        (allocation_id, self.agent_id),
+                    )
+                    has_durable_child = await child_cursor.fetchone() is not None
+                    if has_durable_child and row[2] == "held":
+                        raise RuntimeError(
+                            "durable delegated child allocations must be released "
+                            "through the child-fencing release contract"
+                        )
                     if row[2] == "released":
                         if Decimal(row[3]) != normalized_amount:
                             raise ValueError(
@@ -1357,6 +1414,190 @@ class WalletAgent:
         )
         return True
 
+    async def release_and_fence_delegated_child_wallet(
+        self, *, allocation_id: str, currency: object
+    ) -> Decimal:
+        """Atomically return a durable child's authoritative unspent balance.
+
+        This is the only release path for children created by
+        :meth:`reserve_and_provision_delegated_child_wallet`.  It reads the
+        child's main balance while holding the same SQLite writer used by every
+        debit, zeros and durably fences that child, credits the parent, and
+        records the terminal release in one transaction.  A retry reads the
+        recorded amount and cannot issue another parent credit.
+        """
+
+        db_path = self._require_durable_intent_storage()
+        allocation_id = self._delegated_allocation_id(allocation_id)
+        normalized_currency = self._debit_intent_currency(currency)
+        await self.initialize()
+        created = False
+        new_parent_balance: Decimal | None = None
+        released_amount: Decimal
+        parent_balances: Dict[Currency, Dict[str, Decimal]]
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._ensure_debit_intent_schema(db)
+                    cursor = await db.execute(
+                        """SELECT child_did, amount, currency, state, released_amount
+                           FROM wallet_delegated_allocations
+                           WHERE allocation_id = ? AND agent_id = ?""",
+                        (allocation_id, self.agent_id),
+                    )
+                    allocation = await cursor.fetchone()
+                    if allocation is None:
+                        raise ValueError("delegated allocation is not owned by this wallet")
+                    child_did = str(allocation[0])
+                    held_amount = Decimal(allocation[1])
+                    if allocation[2] != normalized_currency.value:
+                        raise ValueError("delegated allocation currency does not match")
+                    child_cursor = await db.execute(
+                        """SELECT parent_agent_id, child_did, amount, currency, state
+                           FROM wallet_delegated_child_wallets
+                           WHERE allocation_id = ?""",
+                        (allocation_id,),
+                    )
+                    child = await child_cursor.fetchone()
+                    if child is None:
+                        raise ValueError(
+                            "delegated allocation has no durable child wallet to release"
+                        )
+                    if (
+                        child[0] != self.agent_id
+                        or child[1] != child_did
+                        or Decimal(child[2]) != held_amount
+                        or child[3] != normalized_currency.value
+                    ):
+                        raise RuntimeError("delegated child allocation ledger is inconsistent")
+                    if allocation[3] == "released":
+                        if child[4] != "released" or allocation[4] is None:
+                            raise RuntimeError("delegated child release ledger is inconsistent")
+                        parent_balances = await self._balances_for_update(
+                            db, seed_if_missing=True
+                        )
+                        released_amount = Decimal(allocation[4])
+                        await db.commit()
+                    else:
+                        if child[4] != "active":
+                            raise RuntimeError("delegated child release ledger is inconsistent")
+                        balance_cursor = await db.execute(
+                            """SELECT balance FROM wallet_balances
+                               WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                            (child_did, normalized_currency.value),
+                        )
+                        child_balance_row = await balance_cursor.fetchone()
+                        if child_balance_row is None:
+                            raise RuntimeError(
+                                "delegated child wallet has no authoritative main balance"
+                            )
+                        released_amount = Decimal(child_balance_row[0])
+                        if released_amount < 0:
+                            raise RuntimeError("delegated child wallet has an invalid main balance")
+
+                        parent_balances = await self._balances_for_update(
+                            db, seed_if_missing=True
+                        )
+                        new_parent_balance = (
+                            parent_balances[normalized_currency]["main"] + released_amount
+                        )
+                        parent_balances[normalized_currency]["main"] = new_parent_balance
+                        await db.execute(
+                            """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+                               WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                            (
+                                str(new_parent_balance),
+                                self.agent_id,
+                                normalized_currency.value,
+                            ),
+                        )
+                        if normalized_currency is Currency.FIL:
+                            await db.execute(
+                                """INSERT INTO wallet_state
+                                       (agent_id, main_balance, audit_balance, updated_at)
+                                   VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                                   ON CONFLICT(agent_id) DO UPDATE SET
+                                       main_balance = excluded.main_balance,
+                                       audit_balance = excluded.audit_balance,
+                                       updated_at = CURRENT_TIMESTAMP""",
+                                (
+                                    self.agent_id,
+                                    str(new_parent_balance),
+                                    str(parent_balances[Currency.FIL]["audit"]),
+                                ),
+                            )
+                        await db.execute(
+                            """UPDATE wallet_balances SET balance = '0', updated_at = CURRENT_TIMESTAMP
+                               WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                            (child_did, normalized_currency.value),
+                        )
+                        if normalized_currency is Currency.FIL:
+                            await db.execute(
+                                """UPDATE wallet_state
+                                       SET main_balance = '0', updated_at = CURRENT_TIMESTAMP
+                                     WHERE agent_id = ?""",
+                                (child_did,),
+                            )
+                        await db.execute(
+                            """UPDATE wallet_delegated_child_wallets
+                                   SET state = 'released', updated_at = CURRENT_TIMESTAMP
+                                 WHERE allocation_id = ? AND parent_agent_id = ? AND state = 'active'""",
+                            (allocation_id, self.agent_id),
+                        )
+                        await db.execute(
+                            """UPDATE wallet_delegated_allocations
+                                   SET state = 'released', released_amount = ?,
+                                       updated_at = CURRENT_TIMESTAMP
+                                 WHERE allocation_id = ? AND agent_id = ? AND state = 'held'""",
+                            (str(released_amount), allocation_id, self.agent_id),
+                        )
+                        await db.execute(
+                            """INSERT INTO wallet_transactions
+                                   (agent_id, transaction_type, currency, amount, memo, new_balance)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (
+                                self.agent_id,
+                                f"delegated_allocation_release_{normalized_currency.value}",
+                                normalized_currency.value,
+                                str(released_amount),
+                                f"delegated allocation release {allocation_id}",
+                                str(new_parent_balance),
+                            ),
+                        )
+                        await db.execute(
+                            """INSERT INTO wallet_transactions
+                                   (agent_id, transaction_type, currency, amount, memo, new_balance)
+                               VALUES (?, ?, ?, ?, ?, '0')""",
+                            (
+                                child_did,
+                                f"delegated_allocation_child_fence_{normalized_currency.value}",
+                                normalized_currency.value,
+                                str(released_amount),
+                                f"delegated allocation release {allocation_id}",
+                            ),
+                        )
+                        await db.commit()
+                        created = True
+                except BaseException:
+                    await db.rollback()
+                    raise
+        self._balances = parent_balances
+        self._balance_snapshot_at = datetime.now(timezone.utc)
+        if created:
+            assert new_parent_balance is not None
+            self.transaction_history.append(
+                {
+                    "type": f"delegated_allocation_release_{normalized_currency.value}",
+                    "currency": normalized_currency.value,
+                    "amount": str(released_amount),
+                    "memo": f"delegated allocation release {allocation_id}",
+                    "new_balance": str(new_parent_balance),
+                    "timestamp": self._get_timestamp(),
+                }
+            )
+        return released_amount
+
     def _require_durable_intent_storage(self) -> str:
         if not self.db_path:
             # A process-local record would satisfy retries only until the next
@@ -1395,6 +1636,8 @@ class WalletAgent:
                 await db.execute("BEGIN IMMEDIATE")
                 try:
                     await self._ensure_debit_intent_schema(db)
+                    if await self._delegated_child_spending_is_fenced(db):
+                        raise RuntimeError("delegated child wallet has been released")
                     cursor = await db.execute(
                         """SELECT intent_id, amount, memo, currency
                            FROM wallet_debit_intents
@@ -1491,6 +1734,16 @@ class WalletAgent:
                     balances = await self._balances_for_update(
                         db, seed_if_missing=True
                     )
+                    if await self._delegated_child_spending_is_fenced(db):
+                        await db.execute(
+                            """UPDATE wallet_debit_intents
+                               SET state = 'rejected', updated_at = CURRENT_TIMESTAMP
+                               WHERE intent_id = ? AND agent_id = ?""",
+                            (intent_id, self.agent_id),
+                        )
+                        await db.commit()
+                        self._balances = balances
+                        return False
                     balance = balances[currency]["main"]
                     if balance < amount:
                         await db.execute(
