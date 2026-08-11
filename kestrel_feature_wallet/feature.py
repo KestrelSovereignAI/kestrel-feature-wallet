@@ -85,6 +85,10 @@ class WalletAgent:
         # Serializes local callers while SQLite's BEGIN IMMEDIATE transaction
         # provides the cross-process atomicity for durable debit intents.
         self._debit_intent_lock = asyncio.Lock()
+        # Every durable balance mutation, not just delegated debit intents,
+        # shares this local gate and SQLite's BEGIN IMMEDIATE writer boundary.
+        # Separate WalletAgent instances still rely on SQLite for correctness.
+        self._balance_mutation_lock = asyncio.Lock()
 
         # Multi-currency balances
         self._balances: Dict[Currency, Dict[str, Decimal]] = {
@@ -108,8 +112,12 @@ class WalletAgent:
         self._filecoin_adapter = None
         self._last_sync: Optional[datetime] = None
 
-        # Try to load from database first
-        if self.db_path and await self._load_from_db():
+        # A first persistent boot must seed state under the same immediate
+        # transaction used by every later balance mutation.  Otherwise two
+        # WalletAgent instances can both observe an empty database and overwrite
+        # each other's initial/intent state with stale in-memory snapshots.
+        if self.db_path:
+            await self._load_or_seed_persistent_state()
             logger.info(f"WalletAgent loaded from database for agent {self.agent_id}")
             # Also try to load Filecoin address
             await self._load_filecoin_address_from_db()
@@ -125,10 +133,6 @@ class WalletAgent:
                 f"WalletAgent initialized: {main_amount} {self._initial_currency.value} main, "
                 f"{audit_amount} {self._initial_currency.value} audit"
             )
-
-            # Persist initial state if database available
-            if self.db_path:
-                await self._save_to_db()
 
         self._initialized = True
 
@@ -215,6 +219,319 @@ class WalletAgent:
     # Transaction Methods
     # =========================================================================
 
+    @staticmethod
+    def _empty_balances() -> Dict[Currency, Dict[str, Decimal]]:
+        return {
+            currency: {"main": Decimal("0"), "audit": Decimal("0")}
+            for currency in Currency
+        }
+
+    async def _balances_for_update(
+        self, db: aiosqlite.Connection, *, seed_if_missing: bool
+    ) -> Dict[Currency, Dict[str, Decimal]]:
+        """Read the authoritative balance state while holding SQLite's writer.
+
+        Legacy ``wallet_state`` rows are upgraded inside this same transaction;
+        no caller can observe/mutate a half-migrated wallet.  The returned
+        mapping is deliberately detached from ``self._balances`` because that
+        cache may be stale in another process.
+        """
+
+        await self._ensure_debit_intent_schema(db)
+        balances = self._empty_balances()
+        cursor = await db.execute(
+            """SELECT currency, balance_type, balance FROM wallet_balances
+               WHERE agent_id = ?""",
+            (self.agent_id,),
+        )
+        rows = await cursor.fetchall()
+        if rows:
+            present: set[tuple[str, str]] = set()
+            for currency_raw, balance_type, balance in rows:
+                try:
+                    currency = Currency(currency_raw)
+                except ValueError:
+                    continue
+                if balance_type in {"main", "audit"}:
+                    balances[currency][balance_type] = Decimal(balance)
+                    present.add((currency.value, balance_type))
+            # Older multi-currency rows can be sparse. Materialize missing
+            # zero splits while the writer is held so a later UPDATE never
+            # silently affects zero rows.
+            for currency, split in balances.items():
+                for balance_type, amount in split.items():
+                    if (currency.value, balance_type) not in present:
+                        await db.execute(
+                            """INSERT INTO wallet_balances
+                                   (agent_id, currency, balance_type, balance, updated_at)
+                               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id, currency, balance_type) DO NOTHING""",
+                            (
+                                self.agent_id,
+                                currency.value,
+                                balance_type,
+                                str(amount),
+                            ),
+                        )
+            return balances
+
+        cursor = await db.execute(
+            "SELECT main_balance, audit_balance FROM wallet_state WHERE agent_id = ?",
+            (self.agent_id,),
+        )
+        legacy = await cursor.fetchone()
+        if legacy is not None:
+            balances[Currency.FIL]["main"] = Decimal(legacy[0])
+            balances[Currency.FIL]["audit"] = Decimal(legacy[1])
+        elif not seed_if_missing:
+            return balances
+        else:
+            balances[self._initial_currency]["main"] = (
+                self._initial_balance * Decimal("0.9")
+            )
+            balances[self._initial_currency]["audit"] = (
+                self._initial_balance * Decimal("0.1")
+            )
+
+        for currency, split in balances.items():
+            for balance_type, amount in split.items():
+                await db.execute(
+                    """INSERT INTO wallet_balances
+                           (agent_id, currency, balance_type, balance, updated_at)
+                       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                       ON CONFLICT(agent_id, currency, balance_type) DO NOTHING""",
+                    (self.agent_id, currency.value, balance_type, str(amount)),
+                )
+        await db.execute(
+            """INSERT INTO wallet_state
+                   (agent_id, main_balance, audit_balance, updated_at)
+               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(agent_id) DO UPDATE SET
+                   main_balance = excluded.main_balance,
+                   audit_balance = excluded.audit_balance,
+                   updated_at = CURRENT_TIMESTAMP""",
+            (
+                self.agent_id,
+                str(balances[Currency.FIL]["main"]),
+                str(balances[Currency.FIL]["audit"]),
+            ),
+        )
+        return balances
+
+    async def _load_or_seed_persistent_state(self) -> None:
+        """Synchronize this cache from the single durable wallet authority."""
+
+        assert self.db_path is not None
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    balances = await self._balances_for_update(db, seed_if_missing=True)
+                    cursor = await db.execute(
+                        """SELECT transaction_type, currency, amount, memo, new_balance, created_at
+                           FROM wallet_transactions WHERE agent_id = ?
+                           ORDER BY id DESC LIMIT 100""",
+                        (self.agent_id,),
+                    )
+                    rows = await cursor.fetchall()
+                    await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+        self._balances = balances
+        self.transaction_history = [
+            {
+                "type": row[0],
+                "currency": row[1],
+                "amount": row[2],
+                "memo": row[3],
+                "new_balance": row[4],
+                "timestamp": row[5],
+            }
+            for row in reversed(rows)
+        ]
+
+    async def _mutate_balance(
+        self,
+        *,
+        currency: Currency,
+        balance_type: str,
+        delta: Decimal,
+        transaction_type: str,
+        memo: str,
+        require_sufficient: bool,
+    ) -> tuple[bool, Decimal]:
+        """Atomically read-modify-write one balance and its audit record.
+
+        This is the one persistent mutation path for transfer, deposit, audit
+        fees, and external balance reconciliation.  It never writes an entire
+        stale in-memory cache back to SQLite, which is what previously let a
+        legacy write erase a committed durable-intent debit from another
+        WalletAgent process.
+        """
+
+        if balance_type not in {"main", "audit"}:
+            raise ValueError("wallet balance type is invalid")
+        if not isinstance(delta, Decimal) or not delta.is_finite() or delta == 0:
+            raise ValueError("wallet balance mutation must be a finite non-zero Decimal")
+
+        if not self.db_path:
+            current = self._balances[currency][balance_type]
+            if require_sufficient and current + delta < 0:
+                return False, current
+            new_balance = current + delta
+            self._balances[currency][balance_type] = new_balance
+            self.transaction_history.append(
+                {
+                    "type": transaction_type,
+                    "currency": currency.value,
+                    "amount": str(abs(delta)),
+                    "memo": memo,
+                    "new_balance": str(new_balance),
+                    "timestamp": self._get_timestamp(),
+                }
+            )
+            return True, new_balance
+
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    balances = await self._balances_for_update(db, seed_if_missing=True)
+                    current = balances[currency][balance_type]
+                    if require_sufficient and current + delta < 0:
+                        await db.commit()
+                        self._balances = balances
+                        return False, current
+                    new_balance = current + delta
+                    balances[currency][balance_type] = new_balance
+                    await db.execute(
+                        """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE agent_id = ? AND currency = ? AND balance_type = ?""",
+                        (str(new_balance), self.agent_id, currency.value, balance_type),
+                    )
+                    if currency is Currency.FIL:
+                        await db.execute(
+                            """INSERT INTO wallet_state
+                                   (agent_id, main_balance, audit_balance, updated_at)
+                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id) DO UPDATE SET
+                                   main_balance = excluded.main_balance,
+                                   audit_balance = excluded.audit_balance,
+                                   updated_at = CURRENT_TIMESTAMP""",
+                            (
+                                self.agent_id,
+                                str(balances[Currency.FIL]["main"]),
+                                str(balances[Currency.FIL]["audit"]),
+                            ),
+                        )
+                    await db.execute(
+                        """INSERT INTO wallet_transactions
+                               (agent_id, transaction_type, currency, amount, memo, new_balance)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            self.agent_id,
+                            transaction_type,
+                            currency.value,
+                            str(abs(delta)),
+                            memo,
+                            str(new_balance),
+                        ),
+                    )
+                    await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+        self._balances = balances
+        self.transaction_history.append(
+            {
+                "type": transaction_type,
+                "currency": currency.value,
+                "amount": str(abs(delta)),
+                "memo": memo,
+                "new_balance": str(new_balance),
+                "timestamp": self._get_timestamp(),
+            }
+        )
+        return True, new_balance
+
+    async def _set_currency_total_from_external_source(
+        self,
+        *,
+        currency: Currency,
+        total: Decimal,
+        transaction_type: str,
+        memo: str,
+    ) -> tuple[Decimal, Decimal]:
+        """Reconcile a currency total without writing a stale whole snapshot."""
+
+        if not isinstance(total, Decimal) or not total.is_finite() or total < 0:
+            raise ValueError("external wallet balance must be a finite non-negative Decimal")
+        if not self.db_path:
+            old_total = self.get_total_balance(currency)
+            self._balances[currency]["main"] += total - old_total
+            return old_total, total
+
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    balances = await self._balances_for_update(db, seed_if_missing=True)
+                    old_total = balances[currency]["main"] + balances[currency]["audit"]
+                    new_main = balances[currency]["main"] + (total - old_total)
+                    balances[currency]["main"] = new_main
+                    await db.execute(
+                        """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                        (str(new_main), self.agent_id, currency.value),
+                    )
+                    if currency is Currency.FIL:
+                        await db.execute(
+                            """INSERT INTO wallet_state
+                                   (agent_id, main_balance, audit_balance, updated_at)
+                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id) DO UPDATE SET
+                                   main_balance = excluded.main_balance,
+                                   audit_balance = excluded.audit_balance,
+                                   updated_at = CURRENT_TIMESTAMP""",
+                            (
+                                self.agent_id,
+                                str(balances[Currency.FIL]["main"]),
+                                str(balances[Currency.FIL]["audit"]),
+                            ),
+                        )
+                    if old_total != total:
+                        await db.execute(
+                            """INSERT INTO wallet_transactions
+                                   (agent_id, transaction_type, currency, amount, memo, new_balance)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (
+                                self.agent_id,
+                                transaction_type,
+                                currency.value,
+                                str(abs(total - old_total)),
+                                memo,
+                                str(new_main),
+                            ),
+                        )
+                    await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+        self._balances = balances
+        if old_total != total:
+            self.transaction_history.append(
+                {
+                    "type": transaction_type,
+                    "currency": currency.value,
+                    "amount": str(abs(total - old_total)),
+                    "memo": memo,
+                    "new_balance": str(new_main),
+                    "timestamp": self._get_timestamp(),
+                }
+            )
+        return old_total, total
+
     def can_afford(
         self,
         amount: Decimal,
@@ -249,38 +566,26 @@ class WalletAgent:
         Returns:
             True if successful
         """
-        if not self.can_afford(amount, currency, "main"):
+        if amount <= 0:
+            return False
+        success, new_balance = await self._mutate_balance(
+            currency=currency,
+            balance_type="main",
+            delta=-amount,
+            transaction_type=f"transfer_{currency.value}",
+            memo=memo,
+            require_sufficient=True,
+        )
+        if not success:
             logger.warning(
                 f"Transaction failed: Insufficient {currency.value} for {memo}. "
-                f"Need {amount}, have {self._balances[currency]['main']}."
+                f"Need {amount}, have {new_balance}."
             )
             return False
 
-        self._balances[currency]["main"] -= amount
-
-        transaction = {
-            "type": "transfer",
-            "currency": currency.value,
-            "amount": str(amount),
-            "memo": memo,
-            "new_balance": str(self._balances[currency]["main"]),
-            "timestamp": self._get_timestamp(),
-        }
-        self.transaction_history.append(transaction)
-
-        # Persist to database
-        await self._record_transaction(
-            f"transfer_{currency.value}",
-            amount,
-            memo,
-            self._balances[currency]["main"],
-            currency,
-        )
-        await self._save_to_db()
-
         logger.info(
             f"Transaction successful: {memo} for {amount} {currency.value}. "
-            f"New balance: {self._balances[currency]['main']} {currency.value}"
+            f"New balance: {new_balance} {currency.value}"
         )
         return True
 
@@ -291,37 +596,26 @@ class WalletAgent:
         currency: Currency = Currency.FIL,
     ) -> bool:
         """Deduct from audit balance."""
-        if not self.can_afford_audit(amount, currency):
+        if amount <= 0:
+            return False
+        success, new_balance = await self._mutate_balance(
+            currency=currency,
+            balance_type="audit",
+            delta=-amount,
+            transaction_type=f"audit_{currency.value}",
+            memo=memo,
+            require_sufficient=True,
+        )
+        if not success:
             logger.warning(
                 f"Audit fee failed: Insufficient {currency.value} for {memo}. "
-                f"Need {amount}, have {self._balances[currency]['audit']}."
+                f"Need {amount}, have {new_balance}."
             )
             return False
 
-        self._balances[currency]["audit"] -= amount
-
-        transaction = {
-            "type": "audit_fee",
-            "currency": currency.value,
-            "amount": str(amount),
-            "memo": memo,
-            "new_balance": str(self._balances[currency]["audit"]),
-            "timestamp": self._get_timestamp(),
-        }
-        self.transaction_history.append(transaction)
-
-        await self._record_transaction(
-            f"audit_{currency.value}",
-            amount,
-            memo,
-            self._balances[currency]["audit"],
-            currency,
-        )
-        await self._save_to_db()
-
         logger.info(
             f"Audit fee deducted: {memo} for {amount} {currency.value}. "
-            f"New audit balance: {self._balances[currency]['audit']} {currency.value}"
+            f"New audit balance: {new_balance} {currency.value}"
         )
         return True
 
@@ -349,27 +643,16 @@ class WalletAgent:
             return False
 
         balance_type = "audit" if to_audit else "main"
-        self._balances[currency][balance_type] += amount
-        new_balance = self._balances[currency][balance_type]
-
-        transaction = {
-            "type": f"deposit_{balance_type}",
-            "currency": currency.value,
-            "amount": str(amount),
-            "memo": memo,
-            "new_balance": str(new_balance),
-            "timestamp": self._get_timestamp(),
-        }
-        self.transaction_history.append(transaction)
-
-        await self._record_transaction(
-            f"deposit_{balance_type}_{currency.value}",
-            amount,
-            memo,
-            new_balance,
-            currency,
+        success, new_balance = await self._mutate_balance(
+            currency=currency,
+            balance_type=balance_type,
+            delta=amount,
+            transaction_type=f"deposit_{balance_type}_{currency.value}",
+            memo=memo,
+            require_sufficient=False,
         )
-        await self._save_to_db()
+        if not success:
+            return False
 
         logger.info(
             f"Deposit successful: {amount} {currency.value} to {balance_type}. "
@@ -509,6 +792,274 @@ class WalletAgent:
             )
             """
         )
+        # Parent-side delegated budgets used to be a transfer followed by an
+        # in-memory refund flag.  A process loss between either side effect and
+        # its caller acknowledgement left an operator unable to distinguish a
+        # stranded hold from a duplicate credit.  Keep the hold/release key and
+        # its terminal refund amount in the same SQLite authority as balances.
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_delegated_allocations (
+                allocation_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                child_did TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                memo TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('held', 'released')),
+                released_amount TEXT,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+    @staticmethod
+    def _delegated_allocation_id(value: object) -> str:
+        if not isinstance(value, str) or not value or len(value) > 512:
+            raise ValueError("delegated allocation ID is invalid")
+        return value
+
+    @staticmethod
+    def _delegated_allocation_child(value: object) -> str:
+        if not isinstance(value, str) or not value or len(value) > 512:
+            raise ValueError("delegated allocation child DID is invalid")
+        return value
+
+    async def reserve_delegated_allocation(
+        self,
+        *,
+        allocation_id: str,
+        child_did: str,
+        amount: Decimal,
+        memo: str,
+        currency: object,
+    ) -> bool:
+        """Atomically create one parent-side delegated-budget hold.
+
+        ``allocation_id`` is the idempotency key supplied by Core before it
+        constructs a child.  Repeating the exact call observes the original
+        hold; parameter drift or a released ID fails closed rather than taking
+        a second hold for an ambiguous child construction retry.
+        """
+
+        db_path = self._require_durable_intent_storage()
+        allocation_id = self._delegated_allocation_id(allocation_id)
+        child_did = self._delegated_allocation_child(child_did)
+        if not isinstance(memo, str):
+            raise ValueError("delegated allocation memo must be a string")
+        normalized_amount = self._debit_intent_amount(amount)
+        normalized_currency = self._debit_intent_currency(currency)
+        await self.initialize()
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._ensure_debit_intent_schema(db)
+                    cursor = await db.execute(
+                        """SELECT child_did, amount, memo, currency, state
+                           FROM wallet_delegated_allocations
+                           WHERE allocation_id = ? AND agent_id = ?""",
+                        (allocation_id, self.agent_id),
+                    )
+                    row = await cursor.fetchone()
+                    if row is not None:
+                        if (
+                            row[0] != child_did
+                            or Decimal(row[1]) != normalized_amount
+                            or row[2] != memo
+                            or row[3] != normalized_currency.value
+                        ):
+                            raise ValueError(
+                                "delegated allocation ID was reused with different parameters"
+                            )
+                        if row[4] != "held":
+                            raise ValueError("delegated allocation was already released")
+                        balances = await self._balances_for_update(
+                            db, seed_if_missing=True
+                        )
+                        await db.commit()
+                        self._balances = balances
+                        return True
+
+                    balances = await self._balances_for_update(db, seed_if_missing=True)
+                    current = balances[normalized_currency]["main"]
+                    if current < normalized_amount:
+                        await db.commit()
+                        self._balances = balances
+                        return False
+                    new_balance = current - normalized_amount
+                    balances[normalized_currency]["main"] = new_balance
+                    await db.execute(
+                        """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                        (
+                            str(new_balance),
+                            self.agent_id,
+                            normalized_currency.value,
+                        ),
+                    )
+                    if normalized_currency is Currency.FIL:
+                        await db.execute(
+                            """INSERT INTO wallet_state
+                                   (agent_id, main_balance, audit_balance, updated_at)
+                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id) DO UPDATE SET
+                                   main_balance = excluded.main_balance,
+                                   audit_balance = excluded.audit_balance,
+                                   updated_at = CURRENT_TIMESTAMP""",
+                            (
+                                self.agent_id,
+                                str(new_balance),
+                                str(balances[Currency.FIL]["audit"]),
+                            ),
+                        )
+                    await db.execute(
+                        """INSERT INTO wallet_delegated_allocations
+                               (allocation_id, agent_id, child_did, amount, memo, currency, state)
+                           VALUES (?, ?, ?, ?, ?, ?, 'held')""",
+                        (
+                            allocation_id,
+                            self.agent_id,
+                            child_did,
+                            str(normalized_amount),
+                            memo,
+                            normalized_currency.value,
+                        ),
+                    )
+                    await db.execute(
+                        """INSERT INTO wallet_transactions
+                               (agent_id, transaction_type, currency, amount, memo, new_balance)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            self.agent_id,
+                            f"delegated_allocation_hold_{normalized_currency.value}",
+                            normalized_currency.value,
+                            str(normalized_amount),
+                            memo,
+                            str(new_balance),
+                        ),
+                    )
+                    await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+        self._balances = balances
+        self.transaction_history.append(
+            {
+                "type": f"delegated_allocation_hold_{normalized_currency.value}",
+                "currency": normalized_currency.value,
+                "amount": str(normalized_amount),
+                "memo": memo,
+                "new_balance": str(new_balance),
+                "timestamp": self._get_timestamp(),
+            }
+        )
+        return True
+
+    async def release_delegated_allocation(
+        self, *, allocation_id: str, amount: Decimal, currency: object
+    ) -> bool:
+        """Atomically and idempotently credit one delegated-budget release."""
+
+        db_path = self._require_durable_intent_storage()
+        allocation_id = self._delegated_allocation_id(allocation_id)
+        normalized_amount = self._debit_intent_amount(amount)
+        normalized_currency = self._debit_intent_currency(currency)
+        await self.initialize()
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._ensure_debit_intent_schema(db)
+                    cursor = await db.execute(
+                        """SELECT amount, currency, state, released_amount
+                           FROM wallet_delegated_allocations
+                           WHERE allocation_id = ? AND agent_id = ?""",
+                        (allocation_id, self.agent_id),
+                    )
+                    row = await cursor.fetchone()
+                    if row is None:
+                        raise ValueError("delegated allocation is not owned by this wallet")
+                    held_amount = Decimal(row[0])
+                    if row[1] != normalized_currency.value:
+                        raise ValueError("delegated allocation currency does not match")
+                    if row[2] == "released":
+                        if Decimal(row[3]) != normalized_amount:
+                            raise ValueError(
+                                "delegated allocation release amount does not match"
+                            )
+                        balances = await self._balances_for_update(
+                            db, seed_if_missing=True
+                        )
+                        await db.commit()
+                        self._balances = balances
+                        return True
+                    if normalized_amount > held_amount:
+                        raise ValueError("delegated allocation release exceeds held amount")
+                    balances = await self._balances_for_update(db, seed_if_missing=True)
+                    new_balance = balances[normalized_currency]["main"] + normalized_amount
+                    balances[normalized_currency]["main"] = new_balance
+                    await db.execute(
+                        """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                        (
+                            str(new_balance),
+                            self.agent_id,
+                            normalized_currency.value,
+                        ),
+                    )
+                    if normalized_currency is Currency.FIL:
+                        await db.execute(
+                            """INSERT INTO wallet_state
+                                   (agent_id, main_balance, audit_balance, updated_at)
+                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id) DO UPDATE SET
+                                   main_balance = excluded.main_balance,
+                                   audit_balance = excluded.audit_balance,
+                                   updated_at = CURRENT_TIMESTAMP""",
+                            (
+                                self.agent_id,
+                                str(new_balance),
+                                str(balances[Currency.FIL]["audit"]),
+                            ),
+                        )
+                    await db.execute(
+                        """UPDATE wallet_delegated_allocations
+                               SET state = 'released', released_amount = ?,
+                                   updated_at = CURRENT_TIMESTAMP
+                             WHERE allocation_id = ? AND agent_id = ? AND state = 'held'""",
+                        (str(normalized_amount), allocation_id, self.agent_id),
+                    )
+                    await db.execute(
+                        """INSERT INTO wallet_transactions
+                               (agent_id, transaction_type, currency, amount, memo, new_balance)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            self.agent_id,
+                            f"delegated_allocation_release_{normalized_currency.value}",
+                            normalized_currency.value,
+                            str(normalized_amount),
+                            f"delegated allocation release {allocation_id}",
+                            str(new_balance),
+                        ),
+                    )
+                    await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+        self._balances = balances
+        self.transaction_history.append(
+            {
+                "type": f"delegated_allocation_release_{normalized_currency.value}",
+                "currency": normalized_currency.value,
+                "amount": str(normalized_amount),
+                "memo": f"delegated allocation release {allocation_id}",
+                "new_balance": str(new_balance),
+                "timestamp": self._get_timestamp(),
+            }
+        )
+        return True
 
     def _require_durable_intent_storage(self) -> str:
         if not self.db_path:
@@ -618,15 +1169,11 @@ class WalletAgent:
                     currency = Currency(row[2])
                     state = str(row[3])
                     if state == "applied":
-                        cursor = await db.execute(
-                            """SELECT balance FROM wallet_balances
-                               WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
-                            (self.agent_id, currency.value),
+                        balances = await self._balances_for_update(
+                            db, seed_if_missing=True
                         )
-                        balance_row = await cursor.fetchone()
-                        if balance_row is not None:
-                            self._balances[currency]["main"] = Decimal(balance_row[0])
                         await db.commit()
+                        self._balances = balances
                         return True
                     if state == "rejected":
                         await db.commit()
@@ -641,35 +1188,14 @@ class WalletAgent:
                            WHERE intent_id = ? AND agent_id = ?""",
                         (intent_id, self.agent_id),
                     )
-                    cursor = await db.execute(
-                        """SELECT balance FROM wallet_balances
-                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
-                        (self.agent_id, currency.value),
+                    # Read every split after taking the SQLite writer.  An
+                    # ordinary deposit/transfer in another WalletAgent cannot
+                    # be overwritten by this intent, and our local cache is
+                    # refreshed from the same committed source of truth.
+                    balances = await self._balances_for_update(
+                        db, seed_if_missing=True
                     )
-                    balance_row = await cursor.fetchone()
-                    if balance_row is None:
-                        # Migrate a legacy FIL balance inside this same
-                        # transaction.  Other currencies had no legacy
-                        # representation and therefore correctly start at
-                        # zero when no modern row exists.
-                        legacy_balance = Decimal("0")
-                        if currency is Currency.FIL:
-                            cursor = await db.execute(
-                                "SELECT main_balance FROM wallet_state WHERE agent_id = ?",
-                                (self.agent_id,),
-                            )
-                            legacy_row = await cursor.fetchone()
-                            if legacy_row is not None and legacy_row[0] is not None:
-                                legacy_balance = Decimal(legacy_row[0])
-                        balance = legacy_balance
-                        await db.execute(
-                            """INSERT INTO wallet_balances
-                               (agent_id, currency, balance_type, balance, updated_at)
-                               VALUES (?, ?, 'main', ?, CURRENT_TIMESTAMP)""",
-                            (self.agent_id, currency.value, str(balance)),
-                        )
-                    else:
-                        balance = Decimal(balance_row[0])
+                    balance = balances[currency]["main"]
                     if balance < amount:
                         await db.execute(
                             """UPDATE wallet_debit_intents
@@ -686,6 +1212,7 @@ class WalletAgent:
                            WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
                         (str(new_balance), self.agent_id, currency.value),
                     )
+                    balances[currency]["main"] = new_balance
                     if currency is Currency.FIL:
                         await db.execute(
                             """INSERT INTO wallet_state
@@ -697,7 +1224,7 @@ class WalletAgent:
                             (
                                 self.agent_id,
                                 str(new_balance),
-                                str(self._balances[Currency.FIL]["audit"]),
+                                str(balances[Currency.FIL]["audit"]),
                             ),
                         )
                     await db.execute(
@@ -720,7 +1247,7 @@ class WalletAgent:
                         (intent_id, self.agent_id),
                     )
                     await db.commit()
-                    self._balances[currency]["main"] = new_balance
+                    self._balances = balances
                     self.transaction_history.append(
                         {
                             "type": "debit_intent",
@@ -913,58 +1440,23 @@ class WalletAgent:
         try:
             on_chain_balance = await self._filecoin_adapter.get_balance()
 
-            # Calculate difference from internal balance
-            current_total = self.get_total_balance(Currency.FIL)
+            current_total, _ = await self._set_currency_total_from_external_source(
+                currency=Currency.FIL,
+                total=on_chain_balance,
+                transaction_type="sync_FIL",
+                memo="on-chain balance sync",
+            )
             difference = on_chain_balance - current_total
-
-            if difference != Decimal("0"):
-                if difference > 0:
-                    # Deposit detected - record it (goes to main, not split)
-                    self._balances[Currency.FIL]["main"] += difference
-                    await self._save_to_db()
-
-                    transaction = {
-                        "type": "on_chain_sync_deposit",
-                        "currency": Currency.FIL.value,
-                        "amount": str(difference),
-                        "memo": "on-chain balance sync",
-                        "new_balance": str(self._balances[Currency.FIL]["main"]),
-                        "timestamp": self._get_timestamp(),
-                    }
-                    self.transaction_history.append(transaction)
-
-                    await self._record_transaction(
-                        "sync_deposit_FIL",
-                        difference,
-                        "on-chain balance sync",
-                        self._balances[Currency.FIL]["main"],
-                        Currency.FIL,
-                    )
-
-                    logger.info(
-                        f"On-chain sync: detected deposit of {difference} FIL. "
-                        f"Balance: {current_total} -> {on_chain_balance}"
-                    )
-                else:
-                    # Withdrawal detected (external send)
-                    # This updates internal state to match chain
-                    self._balances[Currency.FIL]["main"] += difference  # difference is negative
-                    await self._save_to_db()
-
-                    transaction = {
-                        "type": "on_chain_sync_withdrawal",
-                        "currency": Currency.FIL.value,
-                        "amount": str(abs(difference)),
-                        "memo": "external withdrawal detected",
-                        "new_balance": str(self._balances[Currency.FIL]["main"]),
-                        "timestamp": self._get_timestamp(),
-                    }
-                    self.transaction_history.append(transaction)
-
-                    logger.info(
-                        f"On-chain sync: detected withdrawal of {abs(difference)} FIL. "
-                        f"Balance: {current_total} -> {on_chain_balance}"
-                    )
+            if difference > 0:
+                logger.info(
+                    f"On-chain sync: detected deposit of {difference} FIL. "
+                    f"Balance: {current_total} -> {on_chain_balance}"
+                )
+            elif difference < 0:
+                logger.info(
+                    f"On-chain sync: detected withdrawal of {abs(difference)} FIL. "
+                    f"Balance: {current_total} -> {on_chain_balance}"
+                )
 
             self._last_sync = datetime.now(timezone.utc)
             return True
@@ -1108,55 +1600,17 @@ class WalletAgent:
         return False
 
     async def _save_to_db(self) -> bool:
-        """Persist wallet state to database."""
+        """Refresh the cache; stale snapshots must never be written back.
+
+        Retained as a compatibility hook for callers that used it as a final
+        flush.  All balance mutations now commit in their own transaction, so
+        shutdown can only synchronize its cache with SQLite.
+        """
         if not self.db_path:
             return False
         try:
-            async with aiosqlite.connect(self.db_path) as db:
-                # Create multi-currency table if needed
-                await db.execute("""
-                    CREATE TABLE IF NOT EXISTS wallet_balances (
-                        agent_id TEXT,
-                        currency TEXT,
-                        balance_type TEXT,
-                        balance TEXT,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        PRIMARY KEY (agent_id, currency, balance_type)
-                    )
-                """)
-
-                # Save all balances
-                for currency, balances in self._balances.items():
-                    for balance_type, amount in balances.items():
-                        await db.execute(
-                            """INSERT OR REPLACE INTO wallet_balances
-                               (agent_id, currency, balance_type, balance, updated_at)
-                               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)""",
-                            (self.agent_id, currency.value, balance_type, str(amount))
-                        )
-
-                # Also update legacy table for backward compatibility
-                await db.execute("""
-                    CREATE TABLE IF NOT EXISTS wallet_state (
-                        agent_id TEXT PRIMARY KEY,
-                        main_balance TEXT,
-                        audit_balance TEXT,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                await db.execute(
-                    """INSERT OR REPLACE INTO wallet_state
-                       (agent_id, main_balance, audit_balance, updated_at)
-                       VALUES (?, ?, ?, CURRENT_TIMESTAMP)""",
-                    (
-                        self.agent_id,
-                        str(self._balances[Currency.FIL]["main"]),
-                        str(self._balances[Currency.FIL]["audit"]),
-                    )
-                )
-
-                await db.commit()
-                return True
+            await self._load_or_seed_persistent_state()
+            return True
         except (OSError, IOError) as e:
             logger.error(f"Failed to save wallet state: {e}")
             return False
