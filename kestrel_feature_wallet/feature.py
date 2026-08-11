@@ -10,11 +10,13 @@ Cryostasis Integration:
 - Supports wake-up funding
 """
 
-from decimal import Decimal, getcontext
+import asyncio
+from decimal import Decimal, InvalidOperation, getcontext
 from typing import List, Dict, Optional
 from datetime import datetime, timezone
 from enum import Enum
 import logging
+import uuid
 import aiosqlite
 
 # Set precision for Decimal calculations
@@ -80,6 +82,9 @@ class WalletAgent:
         self._initial_currency = initial_currency
         self.transaction_history: List[Dict] = []
         self._initialized = False
+        # Serializes local callers while SQLite's BEGIN IMMEDIATE transaction
+        # provides the cross-process atomicity for durable debit intents.
+        self._debit_intent_lock = asyncio.Lock()
 
         # Multi-currency balances
         self._balances: Dict[Currency, Dict[str, Decimal]] = {
@@ -417,6 +422,342 @@ class WalletAgent:
                     }
 
         logger.warning(f"Insufficient funds for storage payment: ${amount_usd}")
+        return None
+
+    # =========================================================================
+    # Durable delegated-spend debit intents
+    # =========================================================================
+
+    @staticmethod
+    def _debit_intent_currency(currency: object) -> Currency:
+        """Normalize Core's enum-compatible delegated-wallet currency input."""
+
+        raw = currency.value if isinstance(currency, Currency) else getattr(currency, "value", currency)
+        try:
+            return Currency(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("durable debit intent has an unsupported currency") from exc
+
+    @staticmethod
+    def _debit_intent_amount(amount: Decimal) -> Decimal:
+        if isinstance(amount, bool):
+            raise ValueError("durable debit intent amount must be a Decimal")
+        try:
+            normalized = Decimal(amount)
+        except (TypeError, ValueError, InvalidOperation) as exc:
+            raise ValueError("durable debit intent amount is invalid") from exc
+        if not normalized.is_finite() or normalized <= 0:
+            raise ValueError("durable debit intent amount must be positive")
+        return normalized
+
+    async def _ensure_debit_intent_schema(self, db: aiosqlite.Connection) -> None:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_debit_intents (
+                intent_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                memo TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                state TEXT NOT NULL
+                    CHECK (state IN ('prepared', 'executing', 'applied', 'rejected')),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (agent_id, idempotency_key)
+            )
+            """
+        )
+        # Some production wallets predate the multi-currency table and load
+        # exclusively from ``wallet_state``.  The intent execution transaction
+        # must be able to migrate such a wallet before it mutates a balance;
+        # otherwise a durable retry could either fail after prepare or debit a
+        # synthetic zero balance.
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_balances (
+                agent_id TEXT,
+                currency TEXT,
+                balance_type TEXT,
+                balance TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (agent_id, currency, balance_type)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_state (
+                agent_id TEXT PRIMARY KEY,
+                main_balance TEXT,
+                audit_balance TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT,
+                transaction_type TEXT,
+                currency TEXT DEFAULT 'FIL',
+                amount TEXT,
+                memo TEXT,
+                new_balance TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+    def _require_durable_intent_storage(self) -> str:
+        if not self.db_path:
+            # A process-local record would satisfy retries only until the next
+            # crash, which is exactly the charge-before-work risk this provider
+            # contract exists to remove. Refuse rather than emulate durability.
+            raise RuntimeError("durable debit intents require persistent wallet storage")
+        return self.db_path
+
+    async def prepare_debit_intent(
+        self,
+        *,
+        idempotency_key: str,
+        amount: Decimal,
+        memo: str,
+        currency: object,
+    ) -> str:
+        """Durably reserve an idempotent debit before any balance mutation.
+
+        This is the provider boundary consumed by Core's DelegatedWallet.  It
+        records immutable intent parameters in SQLite first; a retry with the
+        same key returns the original ID, while a parameter mismatch fails
+        closed instead of silently charging a different amount.
+        """
+
+        db_path = self._require_durable_intent_storage()
+        if not isinstance(idempotency_key, str) or not idempotency_key:
+            raise ValueError("durable debit intent requires an idempotency key")
+        if not isinstance(memo, str):
+            raise ValueError("durable debit intent memo must be a string")
+        normalized_amount = self._debit_intent_amount(amount)
+        normalized_currency = self._debit_intent_currency(currency)
+        await self.initialize()
+
+        async with self._debit_intent_lock:
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._ensure_debit_intent_schema(db)
+                    cursor = await db.execute(
+                        """SELECT intent_id, amount, memo, currency
+                           FROM wallet_debit_intents
+                           WHERE agent_id = ? AND idempotency_key = ?""",
+                        (self.agent_id, idempotency_key),
+                    )
+                    row = await cursor.fetchone()
+                    if row is not None:
+                        if (
+                            Decimal(row[1]) != normalized_amount
+                            or row[2] != memo
+                            or row[3] != normalized_currency.value
+                        ):
+                            raise ValueError(
+                                "durable debit idempotency key was reused with different parameters"
+                            )
+                        await db.commit()
+                        return str(row[0])
+                    intent_id = uuid.uuid4().hex
+                    await db.execute(
+                        """INSERT INTO wallet_debit_intents
+                               (intent_id, agent_id, idempotency_key, amount, memo, currency, state)
+                           VALUES (?, ?, ?, ?, ?, ?, 'prepared')""",
+                        (
+                            intent_id,
+                            self.agent_id,
+                            idempotency_key,
+                            str(normalized_amount),
+                            memo,
+                            normalized_currency.value,
+                        ),
+                    )
+                    await db.commit()
+                    return intent_id
+                except BaseException:
+                    await db.rollback()
+                    raise
+
+    async def execute_debit_intent(self, intent_id: str) -> bool:
+        """Atomically apply a prepared debit exactly once.
+
+        Balance mutation, transaction audit, and the terminal intent state are
+        committed in one SQLite transaction.  A crash before commit leaves the
+        intent prepared; a crash after commit makes a retry observe ``applied``
+        without a second debit.
+        """
+
+        db_path = self._require_durable_intent_storage()
+        if not isinstance(intent_id, str) or not intent_id:
+            raise ValueError("durable debit intent ID is required")
+        await self.initialize()
+        async with self._debit_intent_lock:
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._ensure_debit_intent_schema(db)
+                    cursor = await db.execute(
+                        """SELECT amount, memo, currency, state
+                           FROM wallet_debit_intents
+                           WHERE intent_id = ? AND agent_id = ?""",
+                        (intent_id, self.agent_id),
+                    )
+                    row = await cursor.fetchone()
+                    if row is None:
+                        raise ValueError("durable debit intent is not owned by this wallet")
+                    amount = Decimal(row[0])
+                    memo = str(row[1])
+                    currency = Currency(row[2])
+                    state = str(row[3])
+                    if state == "applied":
+                        cursor = await db.execute(
+                            """SELECT balance FROM wallet_balances
+                               WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                            (self.agent_id, currency.value),
+                        )
+                        balance_row = await cursor.fetchone()
+                        if balance_row is not None:
+                            self._balances[currency]["main"] = Decimal(balance_row[0])
+                        await db.commit()
+                        return True
+                    if state == "rejected":
+                        await db.commit()
+                        return False
+
+                    # A previous process cannot commit "executing" without
+                    # committing its accompanying balance/state change. Treat
+                    # a legacy/interrupted marker as safely retryable here.
+                    await db.execute(
+                        """UPDATE wallet_debit_intents
+                           SET state = 'executing', updated_at = CURRENT_TIMESTAMP
+                           WHERE intent_id = ? AND agent_id = ?""",
+                        (intent_id, self.agent_id),
+                    )
+                    cursor = await db.execute(
+                        """SELECT balance FROM wallet_balances
+                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                        (self.agent_id, currency.value),
+                    )
+                    balance_row = await cursor.fetchone()
+                    if balance_row is None:
+                        # Migrate a legacy FIL balance inside this same
+                        # transaction.  Other currencies had no legacy
+                        # representation and therefore correctly start at
+                        # zero when no modern row exists.
+                        legacy_balance = Decimal("0")
+                        if currency is Currency.FIL:
+                            cursor = await db.execute(
+                                "SELECT main_balance FROM wallet_state WHERE agent_id = ?",
+                                (self.agent_id,),
+                            )
+                            legacy_row = await cursor.fetchone()
+                            if legacy_row is not None and legacy_row[0] is not None:
+                                legacy_balance = Decimal(legacy_row[0])
+                        balance = legacy_balance
+                        await db.execute(
+                            """INSERT INTO wallet_balances
+                               (agent_id, currency, balance_type, balance, updated_at)
+                               VALUES (?, ?, 'main', ?, CURRENT_TIMESTAMP)""",
+                            (self.agent_id, currency.value, str(balance)),
+                        )
+                    else:
+                        balance = Decimal(balance_row[0])
+                    if balance < amount:
+                        await db.execute(
+                            """UPDATE wallet_debit_intents
+                               SET state = 'rejected', updated_at = CURRENT_TIMESTAMP
+                               WHERE intent_id = ? AND agent_id = ?""",
+                            (intent_id, self.agent_id),
+                        )
+                        await db.commit()
+                        return False
+
+                    new_balance = balance - amount
+                    await db.execute(
+                        """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+                        (str(new_balance), self.agent_id, currency.value),
+                    )
+                    if currency is Currency.FIL:
+                        await db.execute(
+                            """INSERT INTO wallet_state
+                                   (agent_id, main_balance, audit_balance, updated_at)
+                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id) DO UPDATE SET
+                                   main_balance = excluded.main_balance,
+                                   updated_at = CURRENT_TIMESTAMP""",
+                            (
+                                self.agent_id,
+                                str(new_balance),
+                                str(self._balances[Currency.FIL]["audit"]),
+                            ),
+                        )
+                    await db.execute(
+                        """INSERT INTO wallet_transactions
+                               (agent_id, transaction_type, currency, amount, memo, new_balance)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (
+                            self.agent_id,
+                            f"debit_intent_{currency.value}",
+                            currency.value,
+                            str(amount),
+                            memo,
+                            str(new_balance),
+                        ),
+                    )
+                    await db.execute(
+                        """UPDATE wallet_debit_intents
+                           SET state = 'applied', updated_at = CURRENT_TIMESTAMP
+                           WHERE intent_id = ? AND agent_id = ?""",
+                        (intent_id, self.agent_id),
+                    )
+                    await db.commit()
+                    self._balances[currency]["main"] = new_balance
+                    self.transaction_history.append(
+                        {
+                            "type": "debit_intent",
+                            "currency": currency.value,
+                            "amount": str(amount),
+                            "memo": memo,
+                            "new_balance": str(new_balance),
+                            "timestamp": self._get_timestamp(),
+                        }
+                    )
+                    return True
+                except BaseException:
+                    await db.rollback()
+                    raise
+
+    async def resolve_debit_intent(self, intent_id: str) -> bool | None:
+        """Return a durable terminal outcome, never guessing after a crash."""
+
+        db_path = self._require_durable_intent_storage()
+        if not isinstance(intent_id, str) or not intent_id:
+            raise ValueError("durable debit intent ID is required")
+        await self.initialize()
+        async with aiosqlite.connect(db_path) as db:
+            await self._ensure_debit_intent_schema(db)
+            cursor = await db.execute(
+                """SELECT state FROM wallet_debit_intents
+                   WHERE intent_id = ? AND agent_id = ?""",
+                (intent_id, self.agent_id),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            raise ValueError("durable debit intent is not owned by this wallet")
+        state = str(row[0])
+        if state == "applied":
+            return True
+        if state == "rejected":
+            return False
         return None
 
     # =========================================================================
