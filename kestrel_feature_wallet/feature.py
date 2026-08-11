@@ -957,6 +957,23 @@ class WalletAgent:
                    ADD COLUMN state TEXT NOT NULL DEFAULT 'active'
                    CHECK (state IN ('active', 'released'))"""
             )
+        # The added column defaults old rows to ``active``.  A parent allocation
+        # may already have committed its refund, though, so preserve that
+        # terminal fact before any upgraded child can spend or replay release.
+        # Repeating this reconciliation is safe: only parent-released rows are
+        # fenced, and a row already marked ``released`` is left unchanged.
+        await db.execute(
+            """UPDATE wallet_delegated_child_wallets AS child
+                   SET state = 'released', updated_at = CURRENT_TIMESTAMP
+                 WHERE child.state = 'active'
+                   AND EXISTS (
+                       SELECT 1
+                         FROM wallet_delegated_allocations AS allocation
+                        WHERE allocation.allocation_id = child.allocation_id
+                          AND allocation.agent_id = child.parent_agent_id
+                          AND allocation.state = 'released'
+                   )"""
+        )
 
     async def _delegated_child_spending_is_fenced(
         self, db: aiosqlite.Connection

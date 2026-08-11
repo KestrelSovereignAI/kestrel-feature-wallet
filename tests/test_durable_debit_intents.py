@@ -462,6 +462,94 @@ async def test_durable_child_release_uses_authoritative_balance_fences_and_retri
 
 
 @pytest.mark.asyncio
+async def test_upgrade_fences_already_refunded_child_and_replays_release_without_credit(tmp_path):
+    """Adding the child state column preserves a pre-upgrade terminal refund."""
+
+    db_path = str(tmp_path / "legacy-released-child.db")
+    parent_id = "did:test:legacy-release-parent"
+    child_id = "did:test:legacy-release-child"
+    allocation_id = "legacy-released-allocation"
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """CREATE TABLE wallet_state (
+                   agent_id TEXT PRIMARY KEY, main_balance TEXT, audit_balance TEXT,
+                   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"""
+        )
+        await db.execute(
+            """CREATE TABLE wallet_balances (
+                   agent_id TEXT, currency TEXT, balance_type TEXT, balance TEXT,
+                   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (agent_id, currency, balance_type))"""
+        )
+        await db.execute(
+            """CREATE TABLE wallet_delegated_allocations (
+                   allocation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+                   child_did TEXT NOT NULL, amount TEXT NOT NULL, memo TEXT NOT NULL,
+                   currency TEXT NOT NULL, state TEXT NOT NULL,
+                   released_amount TEXT, created_at TIMESTAMP,
+                   updated_at TIMESTAMP)"""
+        )
+        # This is the schema immediately before ``state`` was added.  The
+        # parent refund committed before the process upgraded the child ledger.
+        await db.execute(
+            """CREATE TABLE wallet_delegated_child_wallets (
+                   allocation_id TEXT PRIMARY KEY, parent_agent_id TEXT NOT NULL,
+                   child_did TEXT NOT NULL, amount TEXT NOT NULL, currency TEXT NOT NULL,
+                   created_at TIMESTAMP, updated_at TIMESTAMP)"""
+        )
+        await db.executemany(
+            """INSERT INTO wallet_state (agent_id, main_balance, audit_balance)
+               VALUES (?, ?, '0')""",
+            [(parent_id, "90"), (child_id, "30")],
+        )
+        await db.executemany(
+            """INSERT INTO wallet_balances (agent_id, currency, balance_type, balance)
+               VALUES (?, 'FIL', 'main', ?)""",
+            [(parent_id, "90"), (child_id, "30")],
+        )
+        await db.execute(
+            """INSERT INTO wallet_delegated_allocations
+                   (allocation_id, agent_id, child_did, amount, memo, currency, state,
+                    released_amount)
+               VALUES (?, ?, ?, '30', 'legacy refund', 'FIL', 'released', '30')""",
+            (allocation_id, parent_id, child_id),
+        )
+        await db.execute(
+            """INSERT INTO wallet_delegated_child_wallets
+                   (allocation_id, parent_agent_id, child_did, amount, currency)
+               VALUES (?, ?, ?, '30', 'FIL')""",
+            (allocation_id, parent_id, child_id),
+        )
+        await db.commit()
+
+    child = WalletAgent(agent_id=child_id, initial_balance=Decimal("999"), db_path=db_path)
+    await child.initialize()
+    assert await child.transfer(Decimal("1"), "late legacy child work") is False
+    with pytest.raises(RuntimeError, match="has been released"):
+        await child.prepare_debit_intent(
+            idempotency_key="legacy-released-child-spend",
+            amount=Decimal("1"),
+            memo="late legacy child work",
+            currency=Currency.FIL,
+        )
+
+    parent = WalletAgent(agent_id=parent_id, initial_balance=Decimal("999"), db_path=db_path)
+    await parent.initialize()
+    # A retry observes the original terminal amount without another parent
+    # credit, even though the old child row initially defaulted to active.
+    assert await parent.release_and_fence_delegated_child_wallet(
+        allocation_id=allocation_id, currency=Currency.FIL
+    ) == Decimal("30")
+    assert parent.get_balance(Currency.FIL, "main") == Decimal("90")
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "SELECT state FROM wallet_delegated_child_wallets WHERE allocation_id = ?",
+            (allocation_id,),
+        )
+        assert await cursor.fetchone() == ("released",)
+
+
+@pytest.mark.asyncio
 async def test_cross_process_readers_refresh_before_async_decisions(tmp_path):
     """Sync getters remain snapshots; fresh async helpers observe another writer."""
 
