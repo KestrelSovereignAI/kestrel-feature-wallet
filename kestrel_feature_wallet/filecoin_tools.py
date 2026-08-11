@@ -161,6 +161,9 @@ Or manually set with an existing address."""
             )
 
         try:
+            # This async reporting path must not describe a stale snapshot when
+            # another wallet process has just committed a balance mutation.
+            await self.wallet.refresh_balance_snapshot()
             # Get current internal balance
             internal_balance = self.wallet.get_total_balance(Currency.FIL)
 

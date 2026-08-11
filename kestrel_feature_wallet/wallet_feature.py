@@ -310,6 +310,10 @@ class WalletFeature(
         if not self.wallet:
             return ToolResult.failed(error="❌ Wallet not initialized")
 
+        # Tool reporting is an async boundary, so it can safely present the
+        # current cross-process SQLite state rather than a stale local cache.
+        await self.wallet.refresh_balance_snapshot()
+
         currency_upper = currency.upper()
 
         if currency_upper == "ALL":
@@ -409,8 +413,9 @@ USD Value: ${usd_value:.2f}""",
                 error=f"❌ Unknown currency: {currency}. Use FIL, USDC, or USDT"
             )
 
-        # Check balance
-        if not self.wallet.can_afford(amount_decimal, curr_enum):
+        # Check a fresh snapshot for useful feedback. ``transfer`` still owns
+        # the final atomic sufficient-funds decision under SQLite's writer.
+        if not await self.wallet.can_afford_fresh(amount_decimal, curr_enum):
             current = self.wallet.get_balance(curr_enum, "main")
             return ToolResult.failed(
                 error=f"❌ Insufficient funds. Have {current} {currency_upper}, need {amount_decimal}"
@@ -650,7 +655,7 @@ Current Balances:
         if not self.wallet:
             return ToolResult.failed(error="❌ Wallet not initialized")
 
-        status = self.wallet.get_status()
+        status = await self.wallet.get_status_fresh()
 
         # Build status report
         lines = ["🏦 **Wallet Status**", ""]
