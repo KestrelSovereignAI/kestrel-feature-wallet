@@ -241,3 +241,128 @@ async def test_delegated_allocation_hold_and_release_are_durable_and_idempotent(
             ("did:test:allocation-parent",),
         )
         assert (await cursor.fetchone())[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_sparse_modern_rows_merge_legacy_fil_before_materializing_missing_splits(tmp_path):
+    """A partial multi-currency migration must not erase legacy FIL reserves."""
+
+    db_path = str(tmp_path / "mixed-schema-wallet.db")
+    agent_id = "did:test:mixed-schema"
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """CREATE TABLE wallet_state (
+                   agent_id TEXT PRIMARY KEY, main_balance TEXT, audit_balance TEXT,
+                   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"""
+        )
+        await db.execute(
+            """CREATE TABLE wallet_balances (
+                   agent_id TEXT, currency TEXT, balance_type TEXT, balance TEXT,
+                   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (agent_id, currency, balance_type))"""
+        )
+        await db.execute(
+            "INSERT INTO wallet_state (agent_id, main_balance, audit_balance) VALUES (?, ?, ?)",
+            (agent_id, "25", "5"),
+        )
+        # This row is enough to trigger the old sparse-row branch, but it says
+        # nothing about the legacy FIL split.
+        await db.execute(
+            """INSERT INTO wallet_balances (agent_id, currency, balance_type, balance)
+               VALUES (?, 'USDC', 'main', '7')""",
+            (agent_id,),
+        )
+        await db.commit()
+
+    wallet = WalletAgent(agent_id=agent_id, initial_balance=Decimal("999"), db_path=db_path)
+    await wallet.initialize()
+
+    assert wallet.get_balance(Currency.FIL, "main") == Decimal("25")
+    assert wallet.get_balance(Currency.FIL, "audit") == Decimal("5")
+    assert wallet.get_balance(Currency.USDC, "main") == Decimal("7")
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            """SELECT balance FROM wallet_balances
+               WHERE agent_id = ? AND currency = 'FIL' AND balance_type = 'main'""",
+            (agent_id,),
+        )
+        assert await cursor.fetchone() == ("25",)
+        cursor = await db.execute(
+            """SELECT balance FROM wallet_balances
+               WHERE agent_id = ? AND currency = 'FIL' AND balance_type = 'audit'""",
+            (agent_id,),
+        )
+        assert await cursor.fetchone() == ("5",)
+
+
+@pytest.mark.asyncio
+async def test_durable_allocation_provisions_child_wallet_atomically_and_idempotently(tmp_path):
+    """The child gets persistent storage and its full main allocation on retry."""
+
+    db_path = str(tmp_path / "delegated-child.db")
+    parent = WalletAgent(
+        agent_id="did:test:parent", initial_balance=Decimal("100"), db_path=db_path
+    )
+    await parent.initialize()
+    kwargs = {
+        "allocation_id": "allocation-child-1",
+        "child_did": "did:test:child",
+        "amount": Decimal("30"),
+        "memo": "budget hold for child did:test:child",
+        "currency": Currency.FIL,
+    }
+
+    child = await parent.reserve_and_provision_delegated_child_wallet(**kwargs)
+    assert child is not None
+    assert child.db_path == db_path
+    assert child.get_balance(Currency.FIL, "main") == Decimal("30")
+    assert parent.get_balance(Currency.FIL, "main") == Decimal("60")
+
+    restarted_parent = WalletAgent(
+        agent_id="did:test:parent", initial_balance=Decimal("999"), db_path=db_path
+    )
+    await restarted_parent.initialize()
+    retried_child = await restarted_parent.reserve_and_provision_delegated_child_wallet(
+        **kwargs
+    )
+    assert retried_child is not None
+    assert retried_child.db_path == db_path
+    assert retried_child.get_balance(Currency.FIL, "main") == Decimal("30")
+    assert restarted_parent.get_balance(Currency.FIL, "main") == Decimal("60")
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM wallet_delegated_child_wallets WHERE allocation_id = ?",
+            ("allocation-child-1",),
+        )
+        assert await cursor.fetchone() == (1,)
+
+
+@pytest.mark.asyncio
+async def test_cross_process_readers_refresh_before_async_decisions(tmp_path):
+    """Sync getters remain snapshots; fresh async helpers observe another writer."""
+
+    db_path = str(tmp_path / "reader-refresh.db")
+    first = WalletAgent(agent_id="did:test:readers", initial_balance=Decimal("100"), db_path=db_path)
+    second = WalletAgent(agent_id="did:test:readers", initial_balance=Decimal("999"), db_path=db_path)
+    await first.initialize()
+    await second.initialize()
+    second.set_cryostasis_threshold(Decimal("200"))
+
+    assert await first.transfer(Decimal("80"), "first process spend") is True
+    # These synchronous calls are explicitly snapshots: no unsafe synchronous
+    # SQLite read occurs inside the event loop.
+    assert second.get_balance(Currency.FIL, "main") == Decimal("90")
+    assert second.can_afford(Decimal("20"), Currency.FIL) is True
+    assert second.check_cryostasis_threshold() is False
+
+    assert await second.get_balance_fresh(Currency.FIL, "main") == Decimal("10")
+    assert await second.can_afford_fresh(Decimal("20"), Currency.FIL) is False
+    assert await second.check_cryostasis_threshold_fresh() is True
+    status = await second.get_status_fresh()
+    assert Decimal(status["main_balance"]) == Decimal("10")
+    assert status["below_cryostasis_threshold"] is True
+    assert status["balance_snapshot_source"] == "sqlite_snapshot"
+    assert status["balance_snapshot_at"] is not None
+    # Final debit enforcement is also authoritative, even if a legacy caller
+    # ignored the fresh preflight helper.
+    assert await second.transfer(Decimal("20"), "stale reader debit") is False

@@ -82,6 +82,13 @@ class WalletAgent:
         self._initial_currency = initial_currency
         self.transaction_history: List[Dict] = []
         self._initialized = False
+        # A persistent wallet's Python mapping is a local *snapshot*, not a
+        # cross-process authority.  SQLite remains the authority and callers
+        # making an async decision must explicitly refresh it first.  Synchronous
+        # compatibility APIs intentionally expose only this stamped snapshot: we
+        # must never block an event loop with a synchronous SQLite read merely to
+        # make a legacy getter appear current.
+        self._balance_snapshot_at: datetime | None = None
         # Serializes local callers while SQLite's BEGIN IMMEDIATE transaction
         # provides the cross-process atomicity for durable debit intents.
         self._debit_intent_lock = asyncio.Lock()
@@ -134,6 +141,7 @@ class WalletAgent:
                 f"{audit_amount} {self._initial_currency.value} audit"
             )
 
+        self._balance_snapshot_at = datetime.now(timezone.utc)
         self._initialized = True
 
     # =========================================================================
@@ -187,6 +195,68 @@ class WalletAgent:
             }
             for currency, balances in self._balances.items()
         }
+
+    @property
+    def balance_snapshot_at(self) -> datetime | None:
+        """UTC time of the local balance snapshot, or ``None`` before refresh.
+
+        This is deliberately metadata, not a freshness promise: another process
+        may commit a SQLite mutation immediately after this snapshot.  Async
+        decision paths use :meth:`refresh_balance_snapshot` before evaluating
+        cached balances; synchronous callers can only inspect this snapshot.
+        """
+
+        return self._balance_snapshot_at
+
+    async def refresh_balance_snapshot(self) -> None:
+        """Refresh this wallet's local cache from the durable authority.
+
+        The method is the explicit async boundary for cross-process freshness.
+        It does not use a synchronous database call (which would deadlock or
+        block a running event loop).  In-memory wallets are already their own
+        authority, so the operation simply stamps the current mapping.
+        """
+
+        if self.db_path:
+            await self._load_or_seed_persistent_state()
+        self._balance_snapshot_at = datetime.now(timezone.utc)
+
+    async def get_balance_fresh(
+        self, currency: Currency = Currency.FIL, balance_type: str = "main"
+    ) -> Decimal:
+        """Return a balance after an authoritative async snapshot refresh."""
+
+        await self.refresh_balance_snapshot()
+        return self.get_balance(currency, balance_type)
+
+    async def can_afford_fresh(
+        self,
+        amount: Decimal,
+        currency: Currency = Currency.FIL,
+        balance_type: str = "main",
+    ) -> bool:
+        """Evaluate affordability against a freshly read durable snapshot."""
+
+        await self.refresh_balance_snapshot()
+        return self.can_afford(amount, currency, balance_type)
+
+    async def get_total_balance_usd_fresh(self) -> Decimal:
+        """Return total USD value after an authoritative async refresh."""
+
+        await self.refresh_balance_snapshot()
+        return self.get_total_balance_usd()
+
+    async def check_cryostasis_threshold_fresh(self) -> bool:
+        """Evaluate cryostasis from a fresh durable balance snapshot."""
+
+        await self.refresh_balance_snapshot()
+        return self.check_cryostasis_threshold()
+
+    async def get_status_fresh(self) -> Dict:
+        """Report wallet status from a freshly read durable snapshot."""
+
+        await self.refresh_balance_snapshot()
+        return self.get_status()
 
     # =========================================================================
     # Exchange Rate Management
@@ -255,6 +325,27 @@ class WalletAgent:
                 if balance_type in {"main", "audit"}:
                     balances[currency][balance_type] = Decimal(balance)
                     present.add((currency.value, balance_type))
+            # A mixed-schema upgrade can already have *some* modern rows while
+            # FIL remains exclusively in the legacy wallet_state row.  Merge
+            # those legacy FIL splits before materializing sparse zero rows;
+            # otherwise the first non-FIL modern balance silently discards
+            # real FIL main/audit funds.
+            missing_fil_splits = {
+                balance_type
+                for balance_type in ("main", "audit")
+                if (Currency.FIL.value, balance_type) not in present
+            }
+            if missing_fil_splits:
+                cursor = await db.execute(
+                    "SELECT main_balance, audit_balance FROM wallet_state WHERE agent_id = ?",
+                    (self.agent_id,),
+                )
+                legacy = await cursor.fetchone()
+                if legacy is not None:
+                    if "main" in missing_fil_splits:
+                        balances[Currency.FIL]["main"] = Decimal(legacy[0])
+                    if "audit" in missing_fil_splits:
+                        balances[Currency.FIL]["audit"] = Decimal(legacy[1])
             # Older multi-currency rows can be sparse. Materialize missing
             # zero splits while the writer is held so a later UPDATE never
             # silently affects zero rows.
@@ -339,6 +430,7 @@ class WalletAgent:
                     await db.rollback()
                     raise
         self._balances = balances
+        self._balance_snapshot_at = datetime.now(timezone.utc)
         self.transaction_history = [
             {
                 "type": row[0],
@@ -381,6 +473,7 @@ class WalletAgent:
                 return False, current
             new_balance = current + delta
             self._balances[currency][balance_type] = new_balance
+            self._balance_snapshot_at = datetime.now(timezone.utc)
             self.transaction_history.append(
                 {
                     "type": transaction_type,
@@ -443,6 +536,7 @@ class WalletAgent:
                     await db.rollback()
                     raise
         self._balances = balances
+        self._balance_snapshot_at = datetime.now(timezone.utc)
         self.transaction_history.append(
             {
                 "type": transaction_type,
@@ -470,6 +564,7 @@ class WalletAgent:
         if not self.db_path:
             old_total = self.get_total_balance(currency)
             self._balances[currency]["main"] += total - old_total
+            self._balance_snapshot_at = datetime.now(timezone.utc)
             return old_total, total
 
         async with self._balance_mutation_lock:
@@ -519,6 +614,7 @@ class WalletAgent:
                     await db.rollback()
                     raise
         self._balances = balances
+        self._balance_snapshot_at = datetime.now(timezone.utc)
         if old_total != total:
             self.transaction_history.append(
                 {
@@ -538,15 +634,21 @@ class WalletAgent:
         currency: Currency = Currency.FIL,
         balance_type: str = "main",
     ) -> bool:
-        """Check if the wallet has sufficient balance."""
+        """Check the local balance snapshot only.
+
+        Persistent wallets may have been changed by another process after the
+        latest snapshot.  This compatibility method must not authorize an
+        irreversible action; async callers use :meth:`can_afford_fresh` and
+        still rely on the atomic mutation path for final enforcement.
+        """
         return self._balances[currency][balance_type] >= amount
 
     def can_afford_usd(self, amount_usd: Decimal) -> bool:
-        """Check if total USD value across all currencies covers the amount."""
+        """Check local snapshot USD value; use the fresh async method for decisions."""
         return self.get_total_balance_usd() >= amount_usd
 
     def can_afford_audit(self, amount: Decimal, currency: Currency = Currency.FIL) -> bool:
-        """Check if audit balance covers the amount."""
+        """Check the local snapshot audit balance only."""
         return self._balances[currency]["audit"] >= amount
 
     async def transfer(
@@ -677,6 +779,11 @@ class WalletAgent:
         Returns:
             Transaction details or None if insufficient funds
         """
+        # Cross-process writers can change the local cache between tool calls.
+        # Refresh before choosing a currency; each transfer remains atomic and
+        # is the final sufficient-funds authority.
+        await self.refresh_balance_snapshot()
+
         # Try preferred currency first
         amount_in_currency = self.convert_from_usd(amount_usd, preferred_currency)
 
@@ -813,6 +920,23 @@ class WalletAgent:
             )
             """
         )
+        # The parent hold and a durable child wallet's initial allocation must
+        # commit together.  This ledger makes child construction idempotent and
+        # prevents a retry from either topping up an existing child or losing a
+        # successful parent hold between processes.
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wallet_delegated_child_wallets (
+                allocation_id TEXT PRIMARY KEY,
+                parent_agent_id TEXT NOT NULL,
+                child_did TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
 
     @staticmethod
     def _delegated_allocation_id(value: object) -> str:
@@ -825,6 +949,91 @@ class WalletAgent:
         if not isinstance(value, str) or not value or len(value) > 512:
             raise ValueError("delegated allocation child DID is invalid")
         return value
+
+    async def _reserve_delegated_allocation_in_transaction(
+        self,
+        db: aiosqlite.Connection,
+        *,
+        allocation_id: str,
+        child_did: str,
+        amount: Decimal,
+        memo: str,
+        currency: Currency,
+    ) -> tuple[bool, Dict[Currency, Dict[str, Decimal]], Decimal | None, bool]:
+        """Reserve one allocation while the caller owns SQLite's writer.
+
+        Returns ``(success, balances, new_parent_balance, created)``.  Both the
+        ordinary reserve API and the Core-facing child provisioner use this one
+        transaction primitive so their idempotency and parameter-drift rules
+        cannot diverge.
+        """
+
+        cursor = await db.execute(
+            """SELECT child_did, amount, memo, currency, state
+               FROM wallet_delegated_allocations
+               WHERE allocation_id = ? AND agent_id = ?""",
+            (allocation_id, self.agent_id),
+        )
+        row = await cursor.fetchone()
+        if row is not None:
+            if (
+                row[0] != child_did
+                or Decimal(row[1]) != amount
+                or row[2] != memo
+                or row[3] != currency.value
+            ):
+                raise ValueError("delegated allocation ID was reused with different parameters")
+            if row[4] != "held":
+                raise ValueError("delegated allocation was already released")
+            balances = await self._balances_for_update(db, seed_if_missing=True)
+            return True, balances, None, False
+
+        balances = await self._balances_for_update(db, seed_if_missing=True)
+        current = balances[currency]["main"]
+        if current < amount:
+            return False, balances, None, False
+        new_balance = current - amount
+        balances[currency]["main"] = new_balance
+        await db.execute(
+            """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
+            (str(new_balance), self.agent_id, currency.value),
+        )
+        if currency is Currency.FIL:
+            await db.execute(
+                """INSERT INTO wallet_state
+                       (agent_id, main_balance, audit_balance, updated_at)
+                   VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(agent_id) DO UPDATE SET
+                       main_balance = excluded.main_balance,
+                       audit_balance = excluded.audit_balance,
+                       updated_at = CURRENT_TIMESTAMP""",
+                (
+                    self.agent_id,
+                    str(new_balance),
+                    str(balances[Currency.FIL]["audit"]),
+                ),
+            )
+        await db.execute(
+            """INSERT INTO wallet_delegated_allocations
+                   (allocation_id, agent_id, child_did, amount, memo, currency, state)
+               VALUES (?, ?, ?, ?, ?, ?, 'held')""",
+            (allocation_id, self.agent_id, child_did, str(amount), memo, currency.value),
+        )
+        await db.execute(
+            """INSERT INTO wallet_transactions
+                   (agent_id, transaction_type, currency, amount, memo, new_balance)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                self.agent_id,
+                f"delegated_allocation_hold_{currency.value}",
+                currency.value,
+                str(amount),
+                memo,
+                str(new_balance),
+            ),
+        )
+        return True, balances, new_balance, True
 
     async def reserve_delegated_allocation(
         self,
@@ -856,106 +1065,193 @@ class WalletAgent:
                 await db.execute("BEGIN IMMEDIATE")
                 try:
                     await self._ensure_debit_intent_schema(db)
-                    cursor = await db.execute(
-                        """SELECT child_did, amount, memo, currency, state
-                           FROM wallet_delegated_allocations
-                           WHERE allocation_id = ? AND agent_id = ?""",
-                        (allocation_id, self.agent_id),
-                    )
-                    row = await cursor.fetchone()
-                    if row is not None:
-                        if (
-                            row[0] != child_did
-                            or Decimal(row[1]) != normalized_amount
-                            or row[2] != memo
-                            or row[3] != normalized_currency.value
-                        ):
-                            raise ValueError(
-                                "delegated allocation ID was reused with different parameters"
-                            )
-                        if row[4] != "held":
-                            raise ValueError("delegated allocation was already released")
-                        balances = await self._balances_for_update(
-                            db, seed_if_missing=True
+                    success, balances, new_balance, created = (
+                        await self._reserve_delegated_allocation_in_transaction(
+                            db,
+                            allocation_id=allocation_id,
+                            child_did=child_did,
+                            amount=normalized_amount,
+                            memo=memo,
+                            currency=normalized_currency,
                         )
-                        await db.commit()
-                        self._balances = balances
-                        return True
-
-                    balances = await self._balances_for_update(db, seed_if_missing=True)
-                    current = balances[normalized_currency]["main"]
-                    if current < normalized_amount:
-                        await db.commit()
-                        self._balances = balances
-                        return False
-                    new_balance = current - normalized_amount
-                    balances[normalized_currency]["main"] = new_balance
-                    await db.execute(
-                        """UPDATE wallet_balances SET balance = ?, updated_at = CURRENT_TIMESTAMP
-                           WHERE agent_id = ? AND currency = ? AND balance_type = 'main'""",
-                        (
-                            str(new_balance),
-                            self.agent_id,
-                            normalized_currency.value,
-                        ),
-                    )
-                    if normalized_currency is Currency.FIL:
-                        await db.execute(
-                            """INSERT INTO wallet_state
-                                   (agent_id, main_balance, audit_balance, updated_at)
-                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                               ON CONFLICT(agent_id) DO UPDATE SET
-                                   main_balance = excluded.main_balance,
-                                   audit_balance = excluded.audit_balance,
-                                   updated_at = CURRENT_TIMESTAMP""",
-                            (
-                                self.agent_id,
-                                str(new_balance),
-                                str(balances[Currency.FIL]["audit"]),
-                            ),
-                        )
-                    await db.execute(
-                        """INSERT INTO wallet_delegated_allocations
-                               (allocation_id, agent_id, child_did, amount, memo, currency, state)
-                           VALUES (?, ?, ?, ?, ?, ?, 'held')""",
-                        (
-                            allocation_id,
-                            self.agent_id,
-                            child_did,
-                            str(normalized_amount),
-                            memo,
-                            normalized_currency.value,
-                        ),
-                    )
-                    await db.execute(
-                        """INSERT INTO wallet_transactions
-                               (agent_id, transaction_type, currency, amount, memo, new_balance)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        (
-                            self.agent_id,
-                            f"delegated_allocation_hold_{normalized_currency.value}",
-                            normalized_currency.value,
-                            str(normalized_amount),
-                            memo,
-                            str(new_balance),
-                        ),
                     )
                     await db.commit()
                 except BaseException:
                     await db.rollback()
                     raise
         self._balances = balances
-        self.transaction_history.append(
-            {
-                "type": f"delegated_allocation_hold_{normalized_currency.value}",
-                "currency": normalized_currency.value,
-                "amount": str(normalized_amount),
-                "memo": memo,
-                "new_balance": str(new_balance),
-                "timestamp": self._get_timestamp(),
-            }
+        self._balance_snapshot_at = datetime.now(timezone.utc)
+        if created:
+            self.transaction_history.append(
+                {
+                    "type": f"delegated_allocation_hold_{normalized_currency.value}",
+                    "currency": normalized_currency.value,
+                    "amount": str(normalized_amount),
+                    "memo": memo,
+                    "new_balance": str(new_balance),
+                    "timestamp": self._get_timestamp(),
+                }
+            )
+        return success
+
+    async def reserve_and_provision_delegated_child_wallet(
+        self,
+        *,
+        allocation_id: str,
+        child_did: str,
+        amount: Decimal,
+        memo: str,
+        currency: object,
+    ) -> "WalletAgent | None":
+        """Atomically hold a budget and create its durable child wallet.
+
+        Core deliberately knows only this provider capability.  The provider
+        chooses the durable child storage layout and commits the parent hold,
+        child main balance, and idempotency record in one SQLite transaction.
+        Retrying the same allocation returns a wallet on the same durable path
+        without taking a second hold or crediting the child twice.
+        """
+
+        db_path = self._require_durable_intent_storage()
+        allocation_id = self._delegated_allocation_id(allocation_id)
+        child_did = self._delegated_allocation_child(child_did)
+        if not isinstance(memo, str):
+            raise ValueError("delegated allocation memo must be a string")
+        normalized_amount = self._debit_intent_amount(amount)
+        normalized_currency = self._debit_intent_currency(currency)
+        await self.initialize()
+
+        async with self._balance_mutation_lock:
+            async with aiosqlite.connect(db_path) as db:
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._ensure_debit_intent_schema(db)
+                    success, balances, new_balance, created = (
+                        await self._reserve_delegated_allocation_in_transaction(
+                            db,
+                            allocation_id=allocation_id,
+                            child_did=child_did,
+                            amount=normalized_amount,
+                            memo=memo,
+                            currency=normalized_currency,
+                        )
+                    )
+                    if not success:
+                        await db.commit()
+                        self._balances = balances
+                        self._balance_snapshot_at = datetime.now(timezone.utc)
+                        return None
+
+                    cursor = await db.execute(
+                        """SELECT parent_agent_id, child_did, amount, currency
+                           FROM wallet_delegated_child_wallets
+                           WHERE allocation_id = ?""",
+                        (allocation_id,),
+                    )
+                    provisioned = await cursor.fetchone()
+                    if provisioned is not None:
+                        if (
+                            provisioned[0] != self.agent_id
+                            or provisioned[1] != child_did
+                            or Decimal(provisioned[2]) != normalized_amount
+                            or provisioned[3] != normalized_currency.value
+                        ):
+                            raise ValueError(
+                                "delegated child allocation was reused with different parameters"
+                            )
+                    else:
+                        # Refuse to attach an allocation to an independently
+                        # initialized child.  The caller can reconcile that
+                        # exceptional case explicitly; silently mixing funds
+                        # would violate the allocation's exact ceiling.
+                        cursor = await db.execute(
+                            "SELECT 1 FROM wallet_balances WHERE agent_id = ? LIMIT 1",
+                            (child_did,),
+                        )
+                        if await cursor.fetchone() is not None:
+                            raise ValueError(
+                                "delegated child wallet already has durable balances"
+                            )
+                        child_balances = self._empty_balances()
+                        child_balances[normalized_currency]["main"] = normalized_amount
+                        for child_currency, split in child_balances.items():
+                            for balance_type, child_amount in split.items():
+                                await db.execute(
+                                    """INSERT INTO wallet_balances
+                                           (agent_id, currency, balance_type, balance, updated_at)
+                                       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)""",
+                                    (
+                                        child_did,
+                                        child_currency.value,
+                                        balance_type,
+                                        str(child_amount),
+                                    ),
+                                )
+                        if normalized_currency is Currency.FIL:
+                            child_main = normalized_amount
+                            child_audit = Decimal("0")
+                        else:
+                            child_main = Decimal("0")
+                            child_audit = Decimal("0")
+                        await db.execute(
+                            """INSERT INTO wallet_state
+                                   (agent_id, main_balance, audit_balance, updated_at)
+                               VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                               ON CONFLICT(agent_id) DO NOTHING""",
+                            (child_did, str(child_main), str(child_audit)),
+                        )
+                        await db.execute(
+                            """INSERT INTO wallet_delegated_child_wallets
+                                   (allocation_id, parent_agent_id, child_did, amount, currency)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (
+                                allocation_id,
+                                self.agent_id,
+                                child_did,
+                                str(normalized_amount),
+                                normalized_currency.value,
+                            ),
+                        )
+                        await db.execute(
+                            """INSERT INTO wallet_transactions
+                                   (agent_id, transaction_type, currency, amount, memo, new_balance)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (
+                                child_did,
+                                f"delegated_allocation_child_funding_{normalized_currency.value}",
+                                normalized_currency.value,
+                                str(normalized_amount),
+                                f"delegated allocation {allocation_id}",
+                                str(normalized_amount),
+                            ),
+                        )
+                    await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
+
+        self._balances = balances
+        self._balance_snapshot_at = datetime.now(timezone.utc)
+        if created:
+            self.transaction_history.append(
+                {
+                    "type": f"delegated_allocation_hold_{normalized_currency.value}",
+                    "currency": normalized_currency.value,
+                    "amount": str(normalized_amount),
+                    "memo": memo,
+                    "new_balance": str(new_balance),
+                    "timestamp": self._get_timestamp(),
+                }
+            )
+        child_wallet = type(self)(
+            agent_id=child_did,
+            initial_balance=Decimal("0"),
+            initial_currency=normalized_currency,
+            db_path=db_path,
+            cryostasis_threshold_usd=self._cryostasis_threshold_usd,
         )
-        return True
+        await child_wallet.initialize()
+        return child_wallet
 
     async def release_delegated_allocation(
         self, *, allocation_id: str, amount: Decimal, currency: object
@@ -1293,7 +1589,7 @@ class WalletAgent:
 
     def check_cryostasis_threshold(self) -> bool:
         """
-        Check if balance is below cryostasis threshold.
+        Check the local snapshot against the cryostasis threshold.
 
         Returns:
             True if wallet balance is below threshold (cryostasis needed)
@@ -1502,7 +1798,7 @@ class WalletAgent:
     # =========================================================================
 
     def get_status(self) -> Dict:
-        """Get complete wallet status for reporting."""
+        """Get status from the local snapshot without blocking the event loop."""
         status = {
             "agent_id": self.agent_id,
             "balances": self.get_all_balances(),
@@ -1518,6 +1814,12 @@ class WalletAgent:
             "main_balance": str(self.get_balance(Currency.FIL, "main")),
             "audit_balance": str(self.get_balance(Currency.FIL, "audit")),
             "total_balance": str(self.get_total_balance(Currency.FIL)),
+            "balance_snapshot_at": (
+                self._balance_snapshot_at.isoformat()
+                if self._balance_snapshot_at is not None
+                else None
+            ),
+            "balance_snapshot_source": "memory" if not self.db_path else "sqlite_snapshot",
         }
 
         # Add Filecoin testnet info

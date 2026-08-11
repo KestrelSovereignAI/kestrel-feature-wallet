@@ -33,8 +33,19 @@ class EconomicGateMixin:
         """
         if not self.wallet:
             return False
+        # This synchronous compatibility gate can only inspect the local
+        # snapshot. Async callers that grant access based on wallet state must
+        # use ``is_paid_tier_fresh`` below; no event-loop-blocking SQLite read
+        # is attempted here.
         total_usd = self.wallet.get_total_balance_usd()
         return total_usd >= Decimal("10.0")
+
+    async def is_paid_tier_fresh(self) -> bool:
+        """Evaluate the paid tier against a freshly read wallet snapshot."""
+
+        if not self.wallet:
+            return False
+        return await self.wallet.get_total_balance_usd_fresh() >= Decimal("10.0")
 
     def has_revenue_share(self) -> bool:
         """
